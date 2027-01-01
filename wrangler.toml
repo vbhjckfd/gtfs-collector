@@ -18,3 +18,28 @@ crons = [
 # [[analytics_engine_datasets]]
 # binding = "ANALYTICS"
 # dataset = "gtfs_collector"
+
+# Regional buses (Lviv oblast, feed region "loda"): the same code as a second
+# worker, gtfs-collector-loda, with its own bucket in the same key layout.
+# Deploy with `make deploy-loda`. Nothing here is inherited from the Lviv worker
+# except name, main and compatibility_date.
+[env.loda.vars]
+FEED = "loda"
+
+[[env.loda.r2_buckets]]
+binding = "BUCKET"
+bucket_name = "gtfs-loda"
+
+# The account's five free cron triggers are taken, so a Durable Object alarm
+# drives this one (Poller in src/worker.js). The empty list stops it from
+# inheriting the crons above.
+[env.loda.triggers]
+crons = []
+
+[[env.loda.durable_objects.bindings]]
+name = "POLLER"
+class_name = "Poller"
+
+[[env.loda.migrations]]
+tag = "v1"
+new_sqlite_classes = ["Poller"]

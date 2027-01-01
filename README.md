@@ -14,6 +14,22 @@ A Cloudflare Worker that periodically fetches GTFS-RT (realtime) vehicle positio
 - Silently skips the 00:00–04:00 window (low transit activity)
 - A second, once-daily cron archives the **GTFS static** feed (schedule data — routes, trips, stop_times, calendar) to `static/YYYY-MM-DD/static.zip`, skipping the write when it hasn't changed since the last archived copy (ETag/Last-Modified from a HEAD request, with a SHA-256 content check as fallback). Static rarely changes, but downstream consumers that score/train against past days need the schedule that was actually in effect that day, not whatever is current.
 
+## Regional buses (`loda`)
+
+The same code is deployed a second time as `gtfs-collector-loda` (`[env.loda]` in [wrangler.toml](wrangler.toml)) for the suburban and intercity buses of Lviv oblast. It is fully separate from the Lviv collector: its own worker and CPU budget, its own bucket `gtfs-loda`, its own HTTP endpoints. The [data layout](#data-layout) inside the bucket is identical, so a consumer switches feeds by switching buckets.
+
+The one difference is what drives it. The Workers Free plan allows five cron triggers per account and they are all taken, so a Durable Object alarm (`Poller` in [src/worker.js](src/worker.js)) polls every 10s and archives static once a day after 02:00 UTC. Outside 04:00–24:00 Kyiv it only wakes once a minute. The chain is started by the first `GET /health`, which also restarts it if it ever stops; an uptime monitor on that URL is worth having.
+
+First deploy:
+
+```sh
+npx wrangler r2 bucket create gtfs-loda
+make deploy-loda
+curl https://gtfs-collector-loda.<your-subdomain>.workers.dev/health   # starts polling; 503 "stale" until the first snapshot
+```
+
+Secrets are per worker: repeat `npx wrangler secret put <NAME> --env loda` for the ones you want. New Relic events and Sentry events carry `feed: lviv` or `feed: loda`; filter dashboards and alerts on it before giving this worker the New Relic key, or its numbers mix into the Lviv ones.
+
 ## Setup
 
 ### Prerequisites
@@ -24,8 +40,8 @@ A Cloudflare Worker that periodically fetches GTFS-RT (realtime) vehicle positio
 ### Deploy
 
 ```sh
-make deploy        # nvm use (Node from .nvmrc) + npx wrangler deploy
-# or: npx wrangler deploy
+make deploy        # Lviv worker: nvm use (Node from .nvmrc) + npx wrangler deploy --env=""
+make deploy-loda   # regional worker: npx wrangler deploy --env loda
 ```
 
 Nothing deploys automatically on merge (no CI workflow); deploy by hand after merging to `main`.
@@ -131,6 +147,8 @@ Rough R2 operation counts, all well within the free tier (Class A 1M/month, Clas
 | `/stats` | 1 `list` per 1,000 snapshots of the day (≤ 10) |
 | `/list`, `/static/list` | 1 `list` per call |
 
+The regional worker adds about the same again in R2 writes (≤ ~220k/month), plus one Durable Object request and two storage writes per poll (≤ ~7.2k and ~14.4k a day; the free plan allows 100k of each).
+
 Storage grows by one day of snapshots per day; nothing is deleted automatically.
 
 ## Development
@@ -152,3 +170,4 @@ npm run dev     # wrangler dev
 
 - `https://track.ua-gis.com/gtfs/lviv/vehicle_position` — Lviv public transit GTFS-RT vehicle positions.
 - `https://track.ua-gis.com/gtfs/lviv/static.zip` — Lviv public transit GTFS static (schedule) feed.
+- `https://track.ua-gis.com/gtfs/loda/vehicle_position`, `https://track.ua-gis.com/gtfs/loda/static.zip` — the same for the oblast's suburban and intercity buses. Not publicly documented; found behind the map on [loda.gov.ua](https://loda.gov.ua/services/text/35043).

@@ -1,13 +1,17 @@
+import { DurableObject } from "cloudflare:workers";
 import { recordEvent } from "./newrelic.js";
 
-const FEED_URL ="https://track.ua-gis.com/gtfs/lviv/vehicle_position";
-const STATIC_FEED_URL = "https://track.ua-gis.com/gtfs/lviv/static.zip";
+// Upstream region: "lviv" unless the worker's environment sets FEED
+// (wrangler.toml deploys a second worker with "loda", the oblast's buses).
+const feedName = (env) => env.FEED ?? "lviv";
+const feedUrl = (env, file) => `https://track.ua-gis.com/gtfs/${feedName(env)}/${file}`;
 const STATIC_CRON = "0 2 * * *";
 const STATIC_LATEST_KEY = "static/_latest.json";
 const MAX_RETRIES = 5;
 const BASE_DELAY_MS = 200;
 const POLL_INTERVAL_MS = 10_000;
 const POLLS_PER_CRON = 6;
+const OFF_HOURS_INTERVAL_MS = 60_000;
 const STALE_FEED_THRESHOLD_SECS = 300;
 const PUT_MAX_RETRIES = 3;
 const LIST_MAX_RETRIES = 3;
@@ -36,9 +40,7 @@ export default {
     if (event.cron === STATIC_CRON) {
       ctx.waitUntil(
         (async () => {
-          const start = Date.now();
-          const outcome = await collectStatic(env);
-          await recordEvent(env, "GtfsCollectorStatic", { ...outcome, durationMs: Date.now() - start });
+          await archiveStatic(env);
         })(),
       );
       return;
@@ -64,17 +66,7 @@ export default {
           }
         }
         if (outcomes.off_hours === POLLS_PER_CRON) return;
-        await recordEvent(env, "GtfsCollectorFire", {
-          polls: POLLS_PER_CRON,
-          written: outcomes.written ?? 0,
-          deduped: outcomes.deduped ?? 0,
-          fetchFailed: outcomes.fetch_failed ?? 0,
-          errors: outcomes.error ?? 0,
-          feedFailure: state.feedFailure ?? null,
-          feedAgeSec: state.feedAgeSecs ?? null,
-          bytes: state.bytes ?? null,
-          durationMs: Date.now() - fireStart,
-        });
+        await recordFire(env, { outcomes, state, startedAt: fireStart });
       })(),
     );
   },
@@ -98,10 +90,34 @@ export default {
   },
 };
 
+async function recordFire(env, { outcomes, state, startedAt }) {
+  await recordEvent(env, "GtfsCollectorFire", {
+    feed: feedName(env),
+    polls: POLLS_PER_CRON,
+    written: outcomes.written ?? 0,
+    deduped: outcomes.deduped ?? 0,
+    fetchFailed: outcomes.fetch_failed ?? 0,
+    errors: outcomes.error ?? 0,
+    feedFailure: state.feedFailure ?? null,
+    feedAgeSec: state.feedAgeSecs ?? null,
+    bytes: state.bytes ?? null,
+    durationMs: Date.now() - startedAt,
+  });
+}
+
+async function archiveStatic(env) {
+  const start = Date.now();
+  const outcome = await collectStatic(env);
+  await recordEvent(env, "GtfsCollectorStatic", { feed: feedName(env), ...outcome, durationMs: Date.now() - start });
+}
+
 async function handleFetch(request, env) {
   const url = new URL(request.url);
 
   if (url.pathname === "/health") {
+    // Starts the alarm chain after the first deploy, and again if it ever stops.
+    if (env.POLLER) await env.POLLER.get(env.POLLER.idFromName("main")).kick();
+
     const now = new Date();
     const today = now.toISOString().slice(0, 10);
     const latest = await findLatestObject(env, today, now);
@@ -361,14 +377,18 @@ function isValidGtfsFeed(buf) {
 // `failure` then classifies the last attempt (`http_404` vs `http_503` vs
 // `network_error` vs `invalid_body`) so a permanent feed URL change is
 // distinguishable from a transient upstream blip in Sentry.
-async function fetchFeed() {
+async function fetchFeed(env) {
   let failure = "unknown";
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
     if (attempt > 0) {
       await new Promise((r) => setTimeout(r, BASE_DELAY_MS * 2 ** attempt));
     }
+    // Not AbortSignal.timeout(): its timer can't be cancelled and keeps the
+    // invocation open for the full 5s, which a Durable Object is billed for.
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FEED_FETCH_TIMEOUT_MS);
     try {
-      const res = await fetch(FEED_URL, { signal: AbortSignal.timeout(FEED_FETCH_TIMEOUT_MS) });
+      const res = await fetch(feedUrl(env, "vehicle_position"), { signal: controller.signal });
       if (!res.ok) {
         failure = `http_${res.status}`;
         continue;
@@ -379,6 +399,8 @@ async function fetchFeed() {
     } catch {
       // network error, timeout (abort), or body read failure
       failure = "network_error";
+    } finally {
+      clearTimeout(timer);
     }
   }
   return { buf: null, failure };
@@ -421,7 +443,7 @@ async function collect(env, state) {
     const hour = kyivHour(new Date());
     if (hour >= 0 && hour < 4) return "off_hours";
 
-    const { buf, failure } = await fetchFeed();
+    const { buf, failure } = await fetchFeed(env);
     if (!buf) {
       state.feedFailure = failure;
       if (!state.warnedUnavailable) {
@@ -512,7 +534,7 @@ async function collectStatic(env) {
 
     // HEAD is only a cheap shortcut; on failure (e.g. 405) fall through to
     // the GET, which reports its own failure.
-    const head = await fetch(STATIC_FEED_URL, {
+    const head = await fetch(feedUrl(env, "static.zip"), {
       method: "HEAD",
       signal: AbortSignal.timeout(STATIC_FETCH_TIMEOUT_MS),
     });
@@ -520,7 +542,7 @@ async function collectStatic(env) {
       return { outcome: "unchanged" }; // unchanged since the last archived copy
     }
 
-    const res = await fetch(STATIC_FEED_URL, { signal: AbortSignal.timeout(STATIC_FETCH_TIMEOUT_MS) });
+    const res = await fetch(feedUrl(env, "static.zip"), { signal: AbortSignal.timeout(STATIC_FETCH_TIMEOUT_MS) });
     if (!res.ok) {
       await captureToSentry(env, `GTFS static feed GET failed (http_${res.status})`, {
         level: "warning",
@@ -692,7 +714,7 @@ async function captureToSentry(env, errorOrMessage, context = {}) {
       level: context.level || "error",
       server_name: "gtfs-collector",
       environment: env.SENTRY_ENVIRONMENT || "production",
-      tags: { service: "gtfs-collector", ...context.tags },
+      tags: { service: "gtfs-collector", feed: feedName(env), ...context.tags },
     };
 
     if (errorOrMessage instanceof Error) {
@@ -761,3 +783,54 @@ export const __testing = {
   listWithRetry,
   collectStatic,
 };
+
+// Drives a worker that has no cron trigger (the free plan's five per account
+// are taken): one poll per alarm, re-armed every 10s. Polling once per alarm,
+// rather than sleeping through a minute as scheduled() does, keeps the object
+// idle between polls, and idle time doesn't count against the free duration
+// quota. The object can be evicted between alarms, so the current fire (six
+// polls: outcomes, dedup marker, warning throttle) lives in storage.
+export class Poller extends DurableObject {
+  async kick() {
+    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now());
+  }
+
+  async alarm() {
+    const start = Date.now();
+    let interval = POLL_INTERVAL_MS;
+    try {
+      if ((await this.#poll(start)) === "off_hours") interval = OFF_HOURS_INTERVAL_MS;
+      await this.#dailyStatic(new Date(start));
+    } catch (err) {
+      await captureToSentry(this.env, err, { tags: { stage: "poller" } });
+    } finally {
+      await this.ctx.storage.setAlarm(Math.max(start + interval, Date.now()));
+    }
+  }
+
+  async #poll(start) {
+    const fire = (await this.ctx.storage.get("fire")) ?? newFire(start, null);
+    const outcome = await collect(this.env, fire.state);
+    if (outcome === "off_hours") return outcome;
+
+    fire.outcomes[outcome] = (fire.outcomes[outcome] ?? 0) + 1;
+    fire.polls++;
+    const done = fire.polls >= POLLS_PER_CRON;
+    await this.ctx.storage.put("fire", done ? newFire(Date.now(), fire.state.lastFeedTimestamp) : fire);
+    if (done) await recordFire(this.env, fire);
+    return outcome;
+  }
+
+  // Same time as the Lviv worker's STATIC_CRON. The day is marked before the
+  // attempt: a run killed midway must not be repeated on every alarm.
+  async #dailyStatic(now) {
+    const today = now.toISOString().slice(0, 10);
+    if (now.getUTCHours() < 2 || (await this.ctx.storage.get("staticDay")) === today) return;
+    await this.ctx.storage.put("staticDay", today);
+    await archiveStatic(this.env);
+  }
+}
+
+function newFire(startedAt, lastFeedTimestamp) {
+  return { startedAt, polls: 0, outcomes: {}, state: { lastFeedTimestamp, warnedUnavailable: false, warnedStale: false } };
+}

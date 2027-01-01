@@ -413,7 +413,7 @@ describe("fetchFeed() failure classification", () => {
   async function fetchFeedWithTimers() {
     // fetchFeed backs off between attempts; drive those timers instead of
     // waiting out the real ~6s of delays.
-    const promise = __testing.fetchFeed();
+    const promise = __testing.fetchFeed(env);
     await vi.advanceTimersByTimeAsync(30_000);
     return promise;
   }
@@ -455,6 +455,25 @@ describe("fetchFeed() failure classification", () => {
     const result = await fetchFeedWithTimers();
     expect(result.failure).toBeNull();
     expect(result.buf.byteLength).toBeGreaterThan(0);
+  });
+});
+
+describe("fetchFeed() timeout", () => {
+  it("gives up on a hung request", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url, { signal }) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)))),
+    );
+    let result;
+    __testing.fetchFeed(env).then((r) => (result = r));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(result).toEqual({ buf: null, failure: "network_error" });
+  });
+
+  it("leaves no timer running after a successful request", async () => {
+    mockFeedOnce(buildFeedMessage({ timestamp: 1_700_000_000 }));
+    expect((await __testing.fetchFeed(env)).failure).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
   });
 });
 
