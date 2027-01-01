@@ -269,7 +269,7 @@ describe("GET /health feed staleness", () => {
 
 describe("collect() dedup and staleness", () => {
   it("skips writing a duplicate snapshot with an unchanged feed timestamp", async () => {
-    const state = { lastFeedTimestamp: null, warnedUnavailable: false, warnedStale: false };
+    const state = { lastFeedTimestamp: null };
     mockFeedOnce(buildFeedMessage({ timestamp: 1_700_000_010, entityCount: 1 }));
 
     await __testing.collect(env, state);
@@ -286,7 +286,7 @@ describe("collect() dedup and staleness", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-07-08T07:00:00.000Z"));
 
-    const state = { lastFeedTimestamp: null, warnedUnavailable: false, warnedStale: false };
+    const state = { lastFeedTimestamp: null };
 
     mockFeedOnce(buildFeedMessage({ timestamp: 1_700_000_020, entityCount: 1 }));
     await __testing.collect(env, state);
@@ -305,7 +305,7 @@ describe("collect() dedup and staleness", () => {
 describe("collect() write failures", () => {
   it("does not treat a feed whose write failed as already stored", async () => {
     vi.useRealTimers(); // putWithRetry backs off with real (short) delays
-    const state = { lastFeedTimestamp: null, warnedUnavailable: false, warnedStale: false };
+    const state = { lastFeedTimestamp: null };
     mockFeedOnce(buildFeedMessage({ timestamp: 1_700_000_040 }));
     const failingEnv = { ...env, BUCKET: { put: vi.fn(async () => { throw new Error("boom"); }) } };
 

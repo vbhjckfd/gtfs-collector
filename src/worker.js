@@ -47,10 +47,9 @@ export default {
     }
     ctx.waitUntil(
       (async () => {
-        // Shared across the six polls in this cron fire: dedupes
-        // back-to-back identical snapshots and throttles Sentry noise to
-        // at most one warning of each kind per fire.
-        const state = { lastFeedTimestamp: lastWrittenFeedTimestamp, warnedUnavailable: false, warnedStale: false };
+        // Shared across the six polls in this cron fire, to dedupe
+        // back-to-back identical snapshots.
+        const state = { lastFeedTimestamp: lastWrittenFeedTimestamp };
         // One New Relic event per fire, not per poll: six polls a minute
         // would be ~7k events a day for no extra signal.
         const outcomes = {};
@@ -76,15 +75,8 @@ export default {
     try {
       return await handleFetch(request, env);
     } catch (err) {
-      // R2 binding errors carry no usable JS stack, so the path tag is the
-      // only way to tell which endpoint failed once it reaches Sentry.
-      let path = "unknown";
-      try {
-        path = new URL(request.url).pathname;
-      } catch {
-        // malformed URL; keep the placeholder
-      }
-      await captureToSentry(env, err, { tags: { handler: "fetch", path } });
+      // Path only: the query string can carry ADMIN_TOKEN.
+      console.error(`[fetch] ${new URL(request.url).pathname}: ${err}`);
       return new Response("error", { status: 500 });
     }
   },
@@ -376,7 +368,7 @@ function isValidGtfsFeed(buf) {
 // Returns { buf, failure }: `buf` is null when every attempt failed, and
 // `failure` then classifies the last attempt (`http_404` vs `http_503` vs
 // `network_error` vs `invalid_body`) so a permanent feed URL change is
-// distinguishable from a transient upstream blip in Sentry.
+// distinguishable from a transient upstream blip in New Relic.
 async function fetchFeed(env) {
   let failure = "unknown";
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
@@ -446,13 +438,6 @@ async function collect(env, state) {
     const { buf, failure } = await fetchFeed(env);
     if (!buf) {
       state.feedFailure = failure;
-      if (!state.warnedUnavailable) {
-        state.warnedUnavailable = true;
-        await captureToSentry(env, "GTFS feed unavailable after all retries", {
-          level: "warning",
-          tags: { stage: "fetch_feed", feed_failure: failure },
-        });
-      }
       return "fetch_failed";
     }
     state.bytes = buf.byteLength;
@@ -462,20 +447,12 @@ async function collect(env, state) {
       feedInfo = parseFeedInfo(buf);
     } catch {
       // unexpected/malformed structure; still write the raw snapshot, just
-      // without the derived metadata, dedup, and staleness signal below
+      // without the derived metadata, dedup, and feed age below
     }
 
     if (feedInfo.headerTimestamp !== null) {
       const ageSecs = Date.now() / 1000 - feedInfo.headerTimestamp;
       state.feedAgeSecs = Math.round(ageSecs);
-      if (ageSecs > STALE_FEED_THRESHOLD_SECS && !state.warnedStale) {
-        state.warnedStale = true;
-        await captureToSentry(env, `GTFS feed is stale (${Math.round(ageSecs)}s old)`, {
-          level: "warning",
-          tags: { stage: "stale_feed" },
-        });
-      }
-
       if (feedInfo.headerTimestamp === state.lastFeedTimestamp) {
         // identical to the last written snapshot; skip the write
         return "deduped";
@@ -507,7 +484,7 @@ async function collect(env, state) {
     if (feedInfo.headerTimestamp !== null) state.lastFeedTimestamp = feedInfo.headerTimestamp;
     return "written";
   } catch (err) {
-    await captureToSentry(env, err, { tags: { stage: "collect" } });
+    console.error(`[collect] ${err}`);
     return "error";
   }
 }
@@ -544,18 +521,10 @@ async function collectStatic(env) {
 
     const res = await fetch(feedUrl(env, "static.zip"), { signal: AbortSignal.timeout(STATIC_FETCH_TIMEOUT_MS) });
     if (!res.ok) {
-      await captureToSentry(env, `GTFS static feed GET failed (http_${res.status})`, {
-        level: "warning",
-        tags: { stage: "fetch_static" },
-      });
       return { outcome: "fetch_failed", httpStatus: res.status };
     }
     const buf = await res.arrayBuffer();
     if (!isZip(buf)) {
-      await captureToSentry(env, "GTFS static feed is not a zip archive", {
-        level: "warning",
-        tags: { stage: "fetch_static" },
-      });
       return { outcome: "invalid_body", bytes: buf.byteLength };
     }
 
@@ -583,7 +552,7 @@ async function collectStatic(env) {
     });
     return { outcome: "archived", bytes: buf.byteLength };
   } catch (err) {
-    await captureToSentry(env, err, { tags: { stage: "collect_static" } });
+    console.error(`[collect_static] ${err}`);
     return { outcome: "error" };
   }
 }
@@ -694,74 +663,6 @@ function parseHeaderTimestamp(view, start, end) {
   return null;
 }
 
-// Minimal dependency-free Sentry client. Builds a single-event envelope and
-// POSTs it to the project's ingest endpoint derived from the DSN. Every event
-// carries `service: "gtfs-collector"` so it can be filtered out of the shared
-// Sentry project. Reporting failures are swallowed — they must never break
-// collection.
-async function captureToSentry(env, errorOrMessage, context = {}) {
-  if (!env.SENTRY_DSN) return;
-  try {
-    const dsn = new URL(env.SENTRY_DSN);
-    const projectId = dsn.pathname.slice(1);
-    const endpoint = `${dsn.protocol}//${dsn.host}/api/${projectId}/envelope/`;
-    const eventId = crypto.randomUUID().replace(/-/g, "");
-
-    const event = {
-      event_id: eventId,
-      timestamp: Date.now() / 1000,
-      platform: "javascript",
-      level: context.level || "error",
-      server_name: "gtfs-collector",
-      environment: env.SENTRY_ENVIRONMENT || "production",
-      tags: { service: "gtfs-collector", feed: feedName(env), ...context.tags },
-    };
-
-    if (errorOrMessage instanceof Error) {
-      event.exception = {
-        values: [
-          {
-            type: errorOrMessage.name,
-            value: errorOrMessage.message,
-            stacktrace: { frames: parseStackFrames(errorOrMessage.stack) },
-          },
-        ],
-      };
-    } else {
-      event.message = String(errorOrMessage);
-    }
-
-    const envelope =
-      JSON.stringify({ event_id: eventId, sent_at: new Date().toISOString(), dsn: env.SENTRY_DSN }) +
-      "\n" +
-      JSON.stringify({ type: "event" }) +
-      "\n" +
-      JSON.stringify(event);
-
-    await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-sentry-envelope" },
-      body: envelope,
-    });
-  } catch {
-    // never let error reporting break the worker
-  }
-}
-
-// Parse a V8 stack trace into Sentry frames (oldest call first).
-function parseStackFrames(stack) {
-  if (!stack) return [];
-  return stack
-    .split("\n")
-    .slice(1)
-    .map((line) => {
-      const m = line.match(/at (?:(.+?) \()?(.+?):(\d+):(\d+)\)?$/);
-      return m ? { function: m[1] || "?", filename: m[2], lineno: +m[3], colno: +m[4] } : null;
-    })
-    .filter(Boolean)
-    .reverse();
-}
-
 // Exposed for unit tests only; Cloudflare's Worker runtime only invokes the
 // default export's `scheduled`/`fetch` handlers.
 export const __testing = {
@@ -789,7 +690,7 @@ export const __testing = {
 // rather than sleeping through a minute as scheduled() does, keeps the object
 // idle between polls, and idle time doesn't count against the free duration
 // quota. The object can be evicted between alarms, so the current fire (six
-// polls: outcomes, dedup marker, warning throttle) lives in storage.
+// polls: outcomes, dedup marker) lives in storage.
 export class Poller extends DurableObject {
   async kick() {
     if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now());
@@ -802,7 +703,7 @@ export class Poller extends DurableObject {
       if ((await this.#poll(start)) === "off_hours") interval = OFF_HOURS_INTERVAL_MS;
       await this.#dailyStatic(new Date(start));
     } catch (err) {
-      await captureToSentry(this.env, err, { tags: { stage: "poller" } });
+      console.error(`[poller] ${err}`);
     } finally {
       await this.ctx.storage.setAlarm(Math.max(start + interval, Date.now()));
     }
@@ -832,5 +733,5 @@ export class Poller extends DurableObject {
 }
 
 function newFire(startedAt, lastFeedTimestamp) {
-  return { startedAt, polls: 0, outcomes: {}, state: { lastFeedTimestamp, warnedUnavailable: false, warnedStale: false } };
+  return { startedAt, polls: 0, outcomes: {}, state: { lastFeedTimestamp } };
 }

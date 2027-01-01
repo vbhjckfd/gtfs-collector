@@ -9,7 +9,7 @@ A Cloudflare Worker that periodically fetches GTFS-RT (realtime) vehicle positio
 - Stores each snapshot to R2 at `raw/YYYY-MM-DD/YYYY-MM-DDTHH:mm:ss.pb`
 - Skips writing a snapshot if the feed's header timestamp is unchanged since the last written snapshot (avoids storing duplicate data when the upstream feed hasn't updated yet). This holds across cron fires while Cloudflare reuses the worker isolate; a fresh isolate writes its first snapshot unconditionally
 - Attaches `feedTimestamp` and `bytes` as R2 custom metadata on each object
-- Warns via Sentry (at most once per cron fire) if the feed is unreachable or its header timestamp is more than 5 minutes stale
+- Reports poll outcomes and feed age to New Relic once per cron fire (optional)
 - Retries transient failures (feed fetch, R2 put, R2 list) with exponential backoff and times out hung requests; see [Reliability](#reliability)
 - Silently skips the 00:00–04:00 window (low transit activity)
 - A second, once-daily cron archives the **GTFS static** feed (schedule data — routes, trips, stop_times, calendar) to `static/YYYY-MM-DD/static.zip`, skipping the write when it hasn't changed since the last archived copy (ETag/Last-Modified from a HEAD request, with a SHA-256 content check as fallback). Static rarely changes, but downstream consumers that score/train against past days need the schedule that was actually in effect that day, not whatever is current.
@@ -28,7 +28,7 @@ make deploy-loda
 curl https://gtfs-collector-loda.<your-subdomain>.workers.dev/health   # starts polling; 503 "stale" until the first snapshot
 ```
 
-Secrets are per worker: repeat `npx wrangler secret put <NAME> --env loda` for the ones you want. New Relic events and Sentry events carry `feed: lviv` or `feed: loda`; filter dashboards and alerts on it before giving this worker the New Relic key, or its numbers mix into the Lviv ones.
+Secrets are per worker: repeat `npx wrangler secret put <NAME> --env loda` for the ones you want. New Relic events carry `feed: lviv` or `feed: loda`; filter dashboards and alerts on it before giving this worker the New Relic key, or its numbers mix into the Lviv ones.
 
 ## Setup
 
@@ -71,8 +71,7 @@ All optional; the worker runs without any of them. Set secrets with `npx wrangle
 
 | Name | Purpose |
 |------|---------|
-| `SENTRY_DSN` | Sentry project DSN. Unset: nothing is reported |
-| `SENTRY_ENVIRONMENT` | Sentry `environment` tag (default `production`) |
+| `NEW_RELIC_LICENSE_KEY` | New Relic ingest licence key, 40 characters. Unset: nothing is reported |
 | `ADMIN_TOKEN` | Protects the endpoints that write to R2 (see [HTTP endpoints](#http-endpoints)). Unset: they are public |
 
 ## HTTP endpoints
@@ -122,18 +121,14 @@ Each `.pb` file is a raw GTFS-RT `FeedMessage` protobuf, content-type `applicati
 | R2 `list` | Up to 3 attempts (`10058` concurrent-request rate limits when an HTTP request overlaps a cron fire) |
 | Failed snapshot write | Not marked as stored, so the next poll retries the same feed instead of skipping it as a duplicate |
 
-### Sentry events
+### Reporting
 
-Every event carries `service: gtfs-collector`, plus:
+| New Relic event | When | Fields |
+|-----------------|------|--------|
+| `GtfsCollectorFire` | Every six polls | `feed`, `written`, `deduped`, `fetchFailed`, `errors`, `feedFailure` (`http_<status>`, `network_error` incl. timeout, `invalid_body`), `feedAgeSec`, `bytes`, `durationMs` |
+| `GtfsCollectorStatic` | Once a day | `feed`, `outcome` (`archived`, `unchanged`, `unchanged_content`, `fetch_failed`, `invalid_body`, `error`), `httpStatus`, `bytes`, `durationMs` |
 
-| Tag | Meaning |
-|-----|---------|
-| `stage: fetch_feed` | Realtime feed unavailable after all retries; `feed_failure` is `http_<status>`, `network_error` (incl. timeout) or `invalid_body` |
-| `stage: stale_feed` | Feed header timestamp more than 5 min old |
-| `stage: collect` | Unexpected error while collecting (e.g. R2 put failed after retries) |
-| `stage: fetch_static` | Static feed GET failed or returned a non-zip body |
-| `stage: collect_static` | Unexpected error while archiving static |
-| `handler: fetch`, `path` | Unhandled error in an HTTP endpoint (returns `500`) |
+Unexpected exceptions are also written with `console.error`; see them live with `npx wrangler tail` (add `--env loda` for the regional worker).
 
 ## Cost
 

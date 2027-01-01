@@ -9,7 +9,7 @@
 //
 // Optional secret (npx wrangler secret put NEW_RELIC_LICENSE_KEY): the 40-char
 // ingest licence key (starts eu01 for this account), not an NRAK-... user API
-// key. Unset: nothing is reported, exactly like SENTRY_DSN gates Sentry.
+// key. Unset: nothing is reported.
 
 // The account is in New Relic's EU region; the US collector rejects EU keys.
 const EVENT_API_HOST = "https://insights-collector.eu01.nr-data.net";
