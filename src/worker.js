@@ -13,6 +13,7 @@ const POLL_INTERVAL_MS = 10_000;
 const POLLS_PER_CRON = 6;
 const OFF_HOURS_INTERVAL_MS = 60_000;
 const STALE_FEED_THRESHOLD_SECS = 300;
+const START_GRACE_MINUTES = 5;
 const PUT_MAX_RETRIES = 3;
 const LIST_MAX_RETRIES = 3;
 // A hung upstream must not stall the whole cron fire: each feed attempt has
@@ -124,8 +125,10 @@ async function handleFetch(request, env) {
 
     const hour = kyivHour(now);
     const offHours = hour >= 0 && hour < 4;
+    // The first snapshot lands up to a minute after collection starts at 04:00.
+    const startingUp = hour === 4 && now.getUTCMinutes() < START_GRACE_MINUTES;
     let status = "ok";
-    if (!offHours) {
+    if (!offHours && !startingUp) {
       if (ageSecs === null || ageSecs > 180) status = "stale";
       else if (feedAgeSecs !== null && feedAgeSecs > STALE_FEED_THRESHOLD_SECS) status = "feed_stale";
     }

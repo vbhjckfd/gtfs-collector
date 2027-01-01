@@ -227,6 +227,18 @@ describe("GET /health", () => {
   });
 });
 
+describe("GET /health at the 04:00 Kyiv start", () => {
+  it("allows five minutes for the first snapshot of the day", async () => {
+    vi.setSystemTime(new Date("2026-07-08T01:04:59.000Z")); // 04:04:59 Kyiv
+    expect((await run(new Request("https://example.com/health"))).status).toBe(200);
+
+    vi.setSystemTime(new Date("2026-07-08T01:05:00.000Z")); // 04:05 Kyiv
+    const late = await run(new Request("https://example.com/health"));
+    expect(late.status).toBe(503);
+    expect((await late.json()).status).toBe("stale");
+  });
+});
+
 describe("GET /health feed staleness", () => {
   const now = new Date("2026-07-08T07:00:00Z");
   const putSnapshot = (feedTimestamp) =>
